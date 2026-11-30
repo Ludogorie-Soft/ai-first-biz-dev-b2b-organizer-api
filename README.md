@@ -386,10 +386,12 @@ If a mailbox's hard bounce rate exceeds **5%** over the last 30 days (at least 1
 - The reason and the numbers at that moment are stored on the mailbox (`paused_reason`, `paused_at`, `paused_bounce_rate`, `paused_bounced_count`, `paused_total_count`).
 - Every user of the company sees a red warning at the top of each page with the reason, asking them to contact an administrator. The Mailboxes page shows the reason next to the mailbox.
 
-**Resuming a paused mailbox** is a global-admin action: Admin page → **Paused mailboxes** → **Resume** (or `PATCH /api/admin/mailboxes/:id/resume`). Resuming:
+**Resuming a paused mailbox** is a global-admin action: Admin page → **Paused mailboxes** → **Resume** (or `PATCH /api/admin/mailboxes/:id/resume` with `{ "cooldown_days": 1 }`). The dialog asks how long to wait before sending starts again. The options are **1, 2, 3, 4, 5 or 10 days**, and the default is **1 day**. The choice is saved on that mailbox (`bounce_cooldown_days`) and is pre-selected the next time it is restored.
+
+The mailbox stays paused until `resume_at`. The email worker then:
 
 - clears the pause and its reason;
-- sets `bounce_check_since` to now, so the bounce check only counts emails sent after the resume. The old bounces that caused the pause do not pause it again, but new bounces above 5% will;
+- sets `bounce_check_since` to that moment, so the bounce check only counts emails sent after the restart. The old bounces that caused the pause do not pause it again, but new bounces above 5% will;
 - spreads queued emails that became due during the pause over the next send windows (working hours, 3–8 min gaps, daily limit) instead of sending them all at once.
 
 Remove or fix the invalid addresses in the lead lists before resuming.

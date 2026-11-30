@@ -7,7 +7,11 @@ import { GetIdentityVerificationAttributesCommand } from '@aws-sdk/client-ses'
 import { enqueueCampaignJobs } from '../utils/enqueueCampaignJobs'
 import { getWarmupStatus } from '../utils/warmup'
 import { setMailboxWarmup } from '../utils/mailboxWarmup'
-import { MAILBOX_PAUSE_FIELDS, resumeMailbox } from '../utils/mailboxPause'
+import {
+  isBounceCooldownDays,
+  MAILBOX_PAUSE_FIELDS,
+  scheduleMailboxResume,
+} from '../utils/mailboxPause'
 
 function getMondayUtcMidnight(): Date {
   const monday = new Date()
@@ -392,6 +396,8 @@ router.get('/mailboxes/limits', async (req: Request, res: Response, next: NextFu
           paused_bounce_rate: mb.paused_bounce_rate,
           paused_bounced_count: mb.paused_bounced_count,
           paused_total_count: mb.paused_total_count,
+          bounce_cooldown_days: mb.bounce_cooldown_days,
+          resume_at: mb.resume_at,
         }
       })
     )
@@ -537,10 +543,13 @@ router.patch('/mailboxes/:id/warmup', async (req: Request, res: Response, next: 
  * @swagger
  * /admin/mailboxes/{id}/resume:
  *   patch:
- *     summary: Resume a paused mailbox, e.g. one auto-paused for a high bounce rate (global admin only)
+ *     summary: Schedule a paused mailbox to resume after a bounce cooldown (global admin only)
  *     description: >
- *       Clears the pause and its reason. The bounce-rate check then only counts emails sent
- *       from now on. Queued emails that became due while paused are spread over the send window.
+ *       For a mailbox paused because of a high bounce rate. Sending stays paused for
+ *       cooldown_days (1, 2, 3, 4, 5 or 10; default is the mailbox's saved value, or 1).
+ *       That choice is saved on the mailbox. When the wait ends, the pause is cleared,
+ *       the bounce-rate check counts only emails sent from then on, and queued emails
+ *       that became due while paused are spread over the send window.
  *     tags: [Admin]
  *     security: [{ bearerAuth: [] }]
  *     parameters:
@@ -548,27 +557,47 @@ router.patch('/mailboxes/:id/warmup', async (req: Request, res: Response, next: 
  *         name: id
  *         required: true
  *         schema: { type: string }
+ *     requestBody:
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             properties:
+ *               cooldown_days:
+ *                 type: integer
+ *                 enum: [1, 2, 3, 4, 5, 10]
  *     responses:
  *       200:
- *         description: "{ id, is_paused: false, rescheduled_jobs }"
+ *         description: "{ id, is_paused: true, resume_at, bounce_cooldown_days }"
+ *       400:
+ *         description: Invalid mailbox ID or cooldown_days
  *       404:
- *         description: Mailbox not found
+ *         description: Mailbox not found or not paused
  */
 router.patch('/mailboxes/:id/resume', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   if (!z.string().uuid().safeParse(req.params.id).success) {
     res.status(400).json({ error: 'Invalid mailbox ID' })
     return
   }
+  const parsed = z.object({ cooldown_days: z.number().int().optional() }).safeParse(req.body ?? {})
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid request' })
+    return
+  }
+  if (parsed.data.cooldown_days !== undefined && !isBounceCooldownDays(parsed.data.cooldown_days)) {
+    res.status(400).json({ error: 'cooldown_days must be one of 1, 2, 3, 4, 5, 10' })
+    return
+  }
   try {
-    const result = await resumeMailbox(req.params.id as string)
+    const result = await scheduleMailboxResume(req.params.id as string, parsed.data.cooldown_days)
     if (!result) {
-      res.status(404).json({ error: 'Mailbox not found' })
+      res.status(404).json({ error: 'Mailbox not found or not paused' })
       return
     }
     console.log(
-      `[Admin] Mailbox ${req.params.id} resumed by ${req.user.email ?? req.user.id} — ${result.rescheduled_jobs} queued email(s) re-spaced`
+      `[Admin] Mailbox ${req.params.id} scheduled to resume at ${result.resume_at} (${result.bounce_cooldown_days} day(s)) by ${req.user.email ?? req.user.id}`
     )
-    res.json({ id: req.params.id, is_paused: false, ...result })
+    res.json({ id: req.params.id, is_paused: true, ...result })
   } catch (err) {
     next(err)
   }

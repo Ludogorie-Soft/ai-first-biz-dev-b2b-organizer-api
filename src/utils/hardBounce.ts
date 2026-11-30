@@ -60,6 +60,7 @@ export async function checkAndPauseIfNeeded(mailboxId: string): Promise<void> {
         paused_bounce_rate: Number(rate.toFixed(4)),
         paused_bounced_count: bounced,
         paused_total_count: logs.length,
+        resume_at: null,
       })
       .eq('id', mailboxId)
       .eq('is_paused', false)

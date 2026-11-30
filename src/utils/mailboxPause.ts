@@ -3,17 +3,99 @@ import { computeScheduledTimes, getDailyLimit } from './warmup'
 
 /** Pause fields returned to the UI so it can explain why a mailbox is paused. */
 export const MAILBOX_PAUSE_FIELDS =
-  'is_paused, paused_reason, paused_at, paused_bounce_rate, paused_bounced_count, paused_total_count'
+  'is_paused, paused_reason, paused_at, paused_bounce_rate, paused_bounced_count, paused_total_count, bounce_cooldown_days, resume_at'
+
+/** Days an admin can wait before a bounce-paused mailbox sends again. */
+export const BOUNCE_COOLDOWN_DAYS = [1, 2, 3, 4, 5, 10] as const
+export type BounceCooldownDays = (typeof BOUNCE_COOLDOWN_DAYS)[number]
+export const DEFAULT_BOUNCE_COOLDOWN_DAYS: BounceCooldownDays = 1
+
+export function isBounceCooldownDays(value: number): value is BounceCooldownDays {
+  return (BOUNCE_COOLDOWN_DAYS as readonly number[]).includes(value)
+}
 
 export interface ResumeResult {
   /** Overdue queued emails spread out again over the send window. */
   rescheduled_jobs: number
 }
 
+export interface ScheduledResume {
+  resume_at: string
+  bounce_cooldown_days: BounceCooldownDays
+}
+
 /**
- * Resumes a paused mailbox (global admin action).
+ * Keeps a bounce-paused mailbox paused, and records when sending should restart.
  *
- * - Clears the pause and its reason.
+ * The chosen wait is saved on the mailbox (`bounce_cooldown_days`) and is the
+ * default the next time an admin restores this inbox. Sending stays off until
+ * `resume_at`; a worker then calls `resumeMailbox`.
+ *
+ * When `cooldownDays` is omitted, the mailbox's saved default is used (1 day
+ * when it has never been set).
+ *
+ * Returns null when the mailbox does not exist or is not paused.
+ */
+export async function scheduleMailboxResume(
+  mailboxId: string,
+  cooldownDays?: number
+): Promise<ScheduledResume | null> {
+  const { data: existing, error: loadError } = await supabaseAdmin
+    .from('mailboxes')
+    .select('id, is_paused, bounce_cooldown_days')
+    .eq('id', mailboxId)
+    .maybeSingle()
+  if (loadError) throw new Error(`Failed to load mailbox: ${loadError.message}`)
+  if (!existing) return null
+
+  const mb = existing as { is_paused: boolean; bounce_cooldown_days: number | null }
+  if (!mb.is_paused) return null
+
+  const stored = mb.bounce_cooldown_days
+  const days = cooldownDays ?? (stored != null && isBounceCooldownDays(stored) ? stored : DEFAULT_BOUNCE_COOLDOWN_DAYS)
+  if (!isBounceCooldownDays(days)) {
+    throw new Error(`cooldown_days must be one of ${BOUNCE_COOLDOWN_DAYS.join(', ')}`)
+  }
+
+  const resumeAt = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString()
+  const { data: updated, error } = await supabaseAdmin
+    .from('mailboxes')
+    .update({ bounce_cooldown_days: days, resume_at: resumeAt })
+    .eq('id', mailboxId)
+    .eq('is_paused', true)
+    .select('resume_at, bounce_cooldown_days')
+    .maybeSingle()
+  if (error) throw new Error(`Failed to schedule mailbox resume: ${error.message}`)
+  if (!updated) return null
+
+  const row = updated as { resume_at: string; bounce_cooldown_days: BounceCooldownDays }
+  return { resume_at: row.resume_at, bounce_cooldown_days: row.bounce_cooldown_days }
+}
+
+/**
+ * Resumes mailboxes whose bounce cooldown has elapsed.
+ * Called by the email worker. Returns how many mailboxes were resumed.
+ */
+export async function resumeDueMailboxes(now = new Date()): Promise<number> {
+  const { data, error } = await supabaseAdmin
+    .from('mailboxes')
+    .select('id')
+    .eq('is_paused', true)
+    .not('resume_at', 'is', null)
+    .lte('resume_at', now.toISOString())
+  if (error) throw new Error(`Failed to load mailboxes due to resume: ${error.message}`)
+
+  const rows = (data ?? []) as { id: string }[]
+  for (const row of rows) {
+    await resumeMailbox(row.id)
+  }
+  return rows.length
+}
+
+/**
+ * Resumes a paused mailbox.
+ *
+ * - Clears the pause, its reason, and any scheduled resume time.
  * - Sets bounce_check_since to now, so the bounce-rate check only counts
  *   emails sent from now on and the old bounces do not pause it again.
  * - Emails that became due while paused would otherwise all go out at once;
@@ -34,6 +116,7 @@ export async function resumeMailbox(mailboxId: string): Promise<ResumeResult | n
       paused_bounce_rate: null,
       paused_bounced_count: null,
       paused_total_count: null,
+      resume_at: null,
       bounce_check_since: now.toISOString(),
     })
     .eq('id', mailboxId)

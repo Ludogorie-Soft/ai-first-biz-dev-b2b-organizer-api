@@ -18,6 +18,10 @@ const db = vi.hoisted(() => {
       update: (p: Row) => ((patch = p), builder),
       eq: (c: string, v: unknown) => (filters.push((r) => r[c] === v), builder),
       lte: (c: string, v: string) => (filters.push((r) => String(r[c]) <= v), builder),
+      not: (c: string, op: string, v: unknown) => (
+        filters.push((r) => (op === 'is' && v === null ? r[c] != null : r[c] !== v)),
+        builder
+      ),
       order: () => builder,
       maybeSingle: async () => ({ data: run()[0] ?? null, error: null }),
       then: (resolve: (v: unknown) => unknown) => resolve({ data: run(), error: null }),
@@ -29,7 +33,7 @@ const db = vi.hoisted(() => {
 
 vi.mock('../config/supabase', () => ({ supabaseAdmin: { from: db.from } }))
 
-import { resumeMailbox } from './mailboxPause'
+import { resumeDueMailboxes, resumeMailbox, scheduleMailboxResume } from './mailboxPause'
 
 const HOUR = 3600 * 1000
 const iso = (offsetMs: number) => new Date(Date.now() + offsetMs).toISOString()
@@ -45,6 +49,8 @@ beforeEach(() => {
       paused_bounced_count: 21,
       paused_total_count: 116,
       bounce_check_since: null,
+      bounce_cooldown_days: 1,
+      resume_at: iso(2 * 24 * HOUR),
       warmup_started_at: iso(-60 * 24 * HOUR),
       daily_email_limit: 18,
     },
@@ -74,6 +80,7 @@ describe('resumeMailbox', () => {
       paused_bounce_rate: null,
       paused_bounced_count: null,
       paused_total_count: null,
+      resume_at: null,
     })
     expect(new Date(mb.bounce_check_since as string).getTime()).toBeGreaterThanOrEqual(before)
   })
@@ -104,5 +111,65 @@ describe('resumeMailbox', () => {
 
   it('returns null for an unknown mailbox', async () => {
     expect(await resumeMailbox('missing')).toBeNull()
+  })
+})
+
+describe('scheduleMailboxResume', () => {
+  it('keeps the mailbox paused and restarts sending after the chosen wait', async () => {
+    const before = Date.now()
+    const result = await scheduleMailboxResume('mb-1', 2)
+    const mb = db.tables.mailboxes[0]
+    expect(mb.is_paused).toBe(true)
+    expect(mb.paused_reason).toBe('high_bounce_rate')
+    expect(mb.bounce_cooldown_days).toBe(2)
+    const resumeAt = new Date(result!.resume_at).getTime()
+    expect(resumeAt).toBeGreaterThanOrEqual(before + 2 * 24 * HOUR - 1000)
+    expect(resumeAt).toBeLessThanOrEqual(Date.now() + 2 * 24 * HOUR + 1000)
+    expect(mb.resume_at).toBe(result!.resume_at)
+  })
+
+  it('uses the mailbox default of 1 day when no wait is given', async () => {
+    const before = Date.now()
+    const result = await scheduleMailboxResume('mb-1')
+    expect(result!.bounce_cooldown_days).toBe(1)
+    const resumeAt = new Date(result!.resume_at).getTime()
+    expect(resumeAt).toBeGreaterThanOrEqual(before + 24 * HOUR - 1000)
+    expect(resumeAt).toBeLessThanOrEqual(Date.now() + 24 * HOUR + 1000)
+  })
+
+  it('uses the wait saved on this mailbox when no wait is given', async () => {
+    db.tables.mailboxes[0].bounce_cooldown_days = 10
+    const result = await scheduleMailboxResume('mb-1')
+    expect(result!.bounce_cooldown_days).toBe(10)
+  })
+
+  it('rejects a wait that is not one of the allowed options', async () => {
+    await expect(scheduleMailboxResume('mb-1', 7)).rejects.toThrow(/cooldown_days/)
+  })
+
+  it('returns null when the mailbox is missing or not paused', async () => {
+    expect(await scheduleMailboxResume('missing', 1)).toBeNull()
+    db.tables.mailboxes[0].is_paused = false
+    expect(await scheduleMailboxResume('mb-1', 1)).toBeNull()
+  })
+})
+
+describe('resumeDueMailboxes', () => {
+  it('resumes only mailboxes whose wait has elapsed', async () => {
+    db.tables.mailboxes.push({
+      id: 'mb-later',
+      is_paused: true,
+      paused_reason: 'high_bounce_rate',
+      resume_at: iso(5 * 24 * HOUR),
+      warmup_started_at: iso(-60 * 24 * HOUR),
+      daily_email_limit: 18,
+    })
+    db.tables.mailboxes[0].resume_at = iso(-HOUR)
+
+    const resumed = await resumeDueMailboxes()
+    expect(resumed).toBe(1)
+    expect(db.tables.mailboxes[0].is_paused).toBe(false)
+    expect(db.tables.mailboxes[0].resume_at).toBeNull()
+    expect(db.tables.mailboxes.find((m) => m.id === 'mb-later')!.is_paused).toBe(true)
   })
 })

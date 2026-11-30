@@ -10,6 +10,7 @@ import { getDailyLimit, delayMsForNextStep, msUntilNextDaySendWindow } from '../
 import { ensureUnsubscribeToken } from '../utils/unsubscribeTokens'
 import { checkAndCompleteCampaign } from '../utils/campaignCompletion'
 import { isHeldForFriendlyWarmup } from '../utils/friendlyWarmup'
+import { resumeDueMailboxes } from '../utils/mailboxPause'
 import {
   EmailQueueRow,
   claimJobs,
@@ -417,6 +418,15 @@ async function processEmailJob(job: EmailQueueRow): Promise<void> {
 }
 
 async function processEmailQueue(): Promise<void> {
+  try {
+    const resumed = await resumeDueMailboxes()
+    if (resumed > 0) {
+      console.log(`[EmailSender] Resumed ${resumed} mailbox(es) after the bounce cooldown`)
+    }
+  } catch (err) {
+    console.error('[EmailSender] resumeDueMailboxes error:', err)
+  }
+
   try {
     await resetStuckJobs()
   } catch (err) {
