@@ -151,14 +151,20 @@ async function processEmailJob(job: EmailQueueRow): Promise<void> {
     return
   }
 
-  // Idempotency guard — skip if this exact step was already sent to this lead.
-  const { count: alreadySentCount } = await supabaseAdmin
+  // Idempotency guard — skip only when this lead has a real sent log for this step.
+  // A count of "something was sent" is not enough: closing the job without that
+  // row leaves the lead unsent and the queue unwilling to try again.
+  if (!leadId || !stepId) throw new Error(`Job ${job.id} is missing lead or step`)
+  const { data: alreadySent, error: alreadySentError } = await supabaseAdmin
     .from('email_logs')
-    .select('id', { count: 'exact', head: true })
+    .select('id')
     .eq('lead_id', leadId)
     .eq('step_id', stepId)
     .eq('status', 'sent')
-  if ((alreadySentCount ?? 0) > 0) {
+    .limit(1)
+    .maybeSingle()
+  if (alreadySentError) throw new Error(`Failed to check existing send for lead ${leadId}: ${alreadySentError.message}`)
+  if (alreadySent) {
     console.log(`[EmailSender] Step ${stepId} already sent to lead ${leadId} — skipping duplicate job`)
     await markJobSent(job.id)
     return

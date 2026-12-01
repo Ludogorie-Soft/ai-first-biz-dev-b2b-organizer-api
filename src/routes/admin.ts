@@ -549,8 +549,9 @@ router.patch('/mailboxes/:id/warmup', async (req: Request, res: Response, next: 
  *       default is the mailbox's saved value, or 1) is counted from when the mailbox was blocked.
  *       That choice is saved on the mailbox. If the wait has already passed, sending restarts now.
  *       Otherwise the mailbox stays paused until then. When sending restarts, the pause is cleared,
- *       the bounce-rate check counts only emails sent from then on, and queued emails
- *       that became due while paused are spread over the send window.
+ *       the bounce-rate check counts only emails sent from then on, queue rows marked sent
+ *       without a delivery record are put back to pending, and overdue emails are spread
+ *       over the send window. Follow-ups already scheduled for later keep their time.
  *     tags: [Admin]
  *     security: [{ bearerAuth: [] }]
  *     parameters:
@@ -569,7 +570,7 @@ router.patch('/mailboxes/:id/warmup', async (req: Request, res: Response, next: 
  *                 enum: [1, 2, 3, 4, 5, 10]
  *     responses:
  *       200:
- *         description: "{ id, is_paused, resume_at, bounce_cooldown_days, resumed_now, rescheduled_jobs }"
+ *         description: "{ id, is_paused, resume_at, bounce_cooldown_days, resumed_now, reopened_jobs, rescheduled_jobs }"
  *       400:
  *         description: Invalid mailbox ID or cooldown_days
  *       404:

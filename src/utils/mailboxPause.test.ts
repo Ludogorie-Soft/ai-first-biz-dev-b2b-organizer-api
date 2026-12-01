@@ -8,21 +8,26 @@ const db = vi.hoisted(() => {
   const from = (table: string) => {
     const filters: Array<(r: Row) => boolean> = []
     let patch: Row | null = null
+    let start = 0
+    let end = Number.POSITIVE_INFINITY
     const run = () => {
       const hit = (tables[table] ?? []).filter((r) => filters.every((f) => f(r)))
       if (patch) hit.forEach((r) => Object.assign(r, patch))
-      return hit.map((r) => ({ ...r }))
+      const sliceEnd = Number.isFinite(end) ? end + 1 : undefined
+      return hit.slice(start, sliceEnd).map((r) => ({ ...r }))
     }
     const builder: Record<string, unknown> = {
       select: () => builder,
       update: (p: Row) => ((patch = p), builder),
       eq: (c: string, v: unknown) => (filters.push((r) => r[c] === v), builder),
+      in: (c: string, values: unknown[]) => (filters.push((r) => values.includes(r[c])), builder),
       lte: (c: string, v: string) => (filters.push((r) => String(r[c]) <= v), builder),
       not: (c: string, op: string, v: unknown) => (
         filters.push((r) => (op === 'is' && v === null ? r[c] != null : r[c] !== v)),
         builder
       ),
       order: () => builder,
+      range: (from: number, to: number) => ((start = from), (end = to), builder),
       maybeSingle: async () => ({ data: run()[0] ?? null, error: null }),
       then: (resolve: (v: unknown) => unknown) => resolve({ data: run(), error: null }),
     }
@@ -66,6 +71,7 @@ beforeEach(() => {
     { id: 'future', mailbox_id: 'mb-1', status: 'pending', send_on_weekends: false, scheduled_at: iso(10 * 24 * HOUR) },
     { id: 'other-mailbox', mailbox_id: 'mb-2', status: 'pending', send_on_weekends: false, scheduled_at: iso(-HOUR) },
   ]
+  db.tables.email_logs = []
 })
 
 describe('resumeMailbox', () => {
@@ -87,7 +93,7 @@ describe('resumeMailbox', () => {
 
   it('spreads overdue emails over the send window instead of sending them at once', async () => {
     const result = await resumeMailbox('mb-1')
-    expect(result).toEqual({ rescheduled_jobs: 30 })
+    expect(result).toEqual({ reopened_jobs: 0, rescheduled_jobs: 30 })
 
     const overdue = db.tables.email_queue
       .filter((j) => String(j.id).startsWith('overdue'))
@@ -99,6 +105,78 @@ describe('resumeMailbox', () => {
     // At least 3 minutes between consecutive sends
     const sorted = [...overdue].sort((a, b) => a - b)
     for (let i = 1; i < sorted.length; i++) expect(sorted[i] - sorted[i - 1]).toBeGreaterThanOrEqual(3 * 60_000)
+  })
+
+  it('reopens emails marked sent that were never delivered, and leaves real sends alone', async () => {
+    const deliveredAt = iso(-2 * HOUR)
+    const bouncedAt = iso(-3 * HOUR)
+    const otherAt = iso(-HOUR)
+    db.tables.email_queue.push(
+      {
+        id: 'unsent',
+        mailbox_id: 'mb-1',
+        lead_id: 'lead-unsent',
+        step_id: 'step-1',
+        status: 'sent',
+        send_on_weekends: false,
+        scheduled_at: iso(-HOUR),
+        attempts: 2,
+        last_error: 'closed without a log',
+      },
+      {
+        id: 'delivered',
+        mailbox_id: 'mb-1',
+        lead_id: 'lead-sent',
+        step_id: 'step-1',
+        status: 'sent',
+        send_on_weekends: false,
+        scheduled_at: deliveredAt,
+      },
+      {
+        id: 'bounced-job',
+        mailbox_id: 'mb-1',
+        lead_id: 'lead-bounced',
+        step_id: 'step-1',
+        status: 'sent',
+        send_on_weekends: false,
+        scheduled_at: bouncedAt,
+      },
+      {
+        id: 'other-unsent',
+        mailbox_id: 'mb-2',
+        lead_id: 'lead-other',
+        step_id: 'step-1',
+        status: 'sent',
+        send_on_weekends: false,
+        scheduled_at: otherAt,
+      }
+    )
+    db.tables.email_logs.push(
+      { mailbox_id: 'mb-1', lead_id: 'lead-sent', step_id: 'step-1', status: 'sent' },
+      { mailbox_id: 'mb-1', lead_id: 'lead-bounced', step_id: 'step-1', status: 'bounced' }
+    )
+
+    const result = await resumeMailbox('mb-1')
+    expect(result).toMatchObject({ reopened_jobs: 1, rescheduled_jobs: 31 })
+
+    const unsent = db.tables.email_queue.find((j) => j.id === 'unsent')!
+    expect(unsent.status).toBe('pending')
+    expect(unsent.attempts).toBe(0)
+    expect(unsent.last_error).toBeNull()
+    expect(new Date(unsent.scheduled_at as string).getTime()).toBeGreaterThanOrEqual(Date.now() - 1000)
+
+    expect(db.tables.email_queue.find((j) => j.id === 'delivered')).toMatchObject({
+      status: 'sent',
+      scheduled_at: deliveredAt,
+    })
+    expect(db.tables.email_queue.find((j) => j.id === 'bounced-job')).toMatchObject({
+      status: 'sent',
+      scheduled_at: bouncedAt,
+    })
+    expect(db.tables.email_queue.find((j) => j.id === 'other-unsent')).toMatchObject({
+      status: 'sent',
+      scheduled_at: otherAt,
+    })
   })
 
   it('keeps later emails and other mailboxes untouched', async () => {
