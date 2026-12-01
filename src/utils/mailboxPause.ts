@@ -22,14 +22,31 @@ export interface ResumeResult {
 export interface ScheduledResume {
   resume_at: string
   bounce_cooldown_days: BounceCooldownDays
+  /** True when the wait since the block had already passed, so sending restarts now. */
+  resumed_now: boolean
+  rescheduled_jobs: number
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000
+
+/**
+ * When sending may restart: `cooldownDays` after the mailbox was blocked.
+ * If the block time is missing, the wait starts from `now`.
+ */
+export function resumeAtFromPause(pausedAt: string | null, cooldownDays: number, now = new Date()): Date {
+  const parsed = pausedAt ? new Date(pausedAt) : now
+  const start = Number.isNaN(parsed.getTime()) ? now : parsed
+  return new Date(start.getTime() + cooldownDays * DAY_MS)
 }
 
 /**
  * Keeps a bounce-paused mailbox paused, and records when sending should restart.
  *
  * The chosen wait is saved on the mailbox (`bounce_cooldown_days`) and is the
- * default the next time an admin restores this inbox. Sending stays off until
- * `resume_at`; a worker then calls `resumeMailbox`.
+ * default the next time an admin restores this inbox. It is counted from
+ * `paused_at` (when sending was blocked), not from when the admin confirms.
+ * Sending stays off until `resume_at`; a worker then calls `resumeMailbox`.
+ * If that moment has already passed, the mailbox is resumed immediately.
  *
  * When `cooldownDays` is omitted, the mailbox's saved default is used (1 day
  * when it has never been set).
@@ -42,13 +59,13 @@ export async function scheduleMailboxResume(
 ): Promise<ScheduledResume | null> {
   const { data: existing, error: loadError } = await supabaseAdmin
     .from('mailboxes')
-    .select('id, is_paused, bounce_cooldown_days')
+    .select('id, is_paused, paused_at, bounce_cooldown_days')
     .eq('id', mailboxId)
     .maybeSingle()
   if (loadError) throw new Error(`Failed to load mailbox: ${loadError.message}`)
   if (!existing) return null
 
-  const mb = existing as { is_paused: boolean; bounce_cooldown_days: number | null }
+  const mb = existing as { is_paused: boolean; paused_at: string | null; bounce_cooldown_days: number | null }
   if (!mb.is_paused) return null
 
   const stored = mb.bounce_cooldown_days
@@ -57,10 +74,30 @@ export async function scheduleMailboxResume(
     throw new Error(`cooldown_days must be one of ${BOUNCE_COOLDOWN_DAYS.join(', ')}`)
   }
 
-  const resumeAt = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString()
+  const resumeAt = resumeAtFromPause(mb.paused_at, days)
+  if (resumeAt.getTime() <= Date.now()) {
+    const { data: saved, error: saveError } = await supabaseAdmin
+      .from('mailboxes')
+      .update({ bounce_cooldown_days: days })
+      .eq('id', mailboxId)
+      .eq('is_paused', true)
+      .select('id')
+      .maybeSingle()
+    if (saveError) throw new Error(`Failed to save bounce cooldown: ${saveError.message}`)
+    if (!saved) return null
+    const resumed = await resumeMailbox(mailboxId)
+    if (!resumed) return null
+    return {
+      resume_at: resumeAt.toISOString(),
+      bounce_cooldown_days: days,
+      resumed_now: true,
+      rescheduled_jobs: resumed.rescheduled_jobs,
+    }
+  }
+
   const { data: updated, error } = await supabaseAdmin
     .from('mailboxes')
-    .update({ bounce_cooldown_days: days, resume_at: resumeAt })
+    .update({ bounce_cooldown_days: days, resume_at: resumeAt.toISOString() })
     .eq('id', mailboxId)
     .eq('is_paused', true)
     .select('resume_at, bounce_cooldown_days')
@@ -69,7 +106,7 @@ export async function scheduleMailboxResume(
   if (!updated) return null
 
   const row = updated as { resume_at: string; bounce_cooldown_days: BounceCooldownDays }
-  return { resume_at: row.resume_at, bounce_cooldown_days: row.bounce_cooldown_days }
+  return { resume_at: row.resume_at, bounce_cooldown_days: row.bounce_cooldown_days, resumed_now: false, rescheduled_jobs: 0 }
 }
 
 /**

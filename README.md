@@ -388,7 +388,7 @@ If a mailbox's hard bounce rate exceeds **5%** over the last 30 days (at least 1
 
 **Resuming a paused mailbox** is a global-admin action: Admin page → **Paused mailboxes** → **Resume** (or `PATCH /api/admin/mailboxes/:id/resume` with `{ "cooldown_days": 1 }`). The dialog asks how long to wait before sending starts again. The options are **1, 2, 3, 4, 5 or 10 days**, and the default is **1 day**. The choice is saved on that mailbox (`bounce_cooldown_days`) and is pre-selected the next time it is restored.
 
-The mailbox stays paused until `resume_at`. The email worker then:
+The wait is counted from `paused_at` (when the mailbox was blocked). `resume_at` is that moment plus the chosen number of days. If `resume_at` is still in the future, the mailbox stays paused until then and the email worker restarts it. If the wait has already passed, sending restarts when the admin confirms. Restarting:
 
 - clears the pause and its reason;
 - sets `bounce_check_since` to that moment, so the bounce check only counts emails sent after the restart. The old bounces that caused the pause do not pause it again, but new bounces above 5% will;

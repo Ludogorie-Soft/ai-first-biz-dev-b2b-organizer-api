@@ -115,32 +115,45 @@ describe('resumeMailbox', () => {
 })
 
 describe('scheduleMailboxResume', () => {
-  it('keeps the mailbox paused and restarts sending after the chosen wait', async () => {
-    const before = Date.now()
+  it('counts the wait from when the mailbox was blocked', async () => {
+    const blockedAt = Date.now() - 6 * HOUR
+    db.tables.mailboxes[0].paused_at = new Date(blockedAt).toISOString()
     const result = await scheduleMailboxResume('mb-1', 2)
     const mb = db.tables.mailboxes[0]
     expect(mb.is_paused).toBe(true)
     expect(mb.paused_reason).toBe('high_bounce_rate')
-    expect(mb.bounce_cooldown_days).toBe(2)
+    expect(result).toMatchObject({ bounce_cooldown_days: 2, resumed_now: false, rescheduled_jobs: 0 })
     const resumeAt = new Date(result!.resume_at).getTime()
-    expect(resumeAt).toBeGreaterThanOrEqual(before + 2 * 24 * HOUR - 1000)
-    expect(resumeAt).toBeLessThanOrEqual(Date.now() + 2 * 24 * HOUR + 1000)
+    expect(resumeAt).toBeGreaterThanOrEqual(blockedAt + 2 * 24 * HOUR - 1000)
+    expect(resumeAt).toBeLessThanOrEqual(blockedAt + 2 * 24 * HOUR + 1000)
     expect(mb.resume_at).toBe(result!.resume_at)
   })
 
-  it('uses the mailbox default of 1 day when no wait is given', async () => {
-    const before = Date.now()
+  it('uses the mailbox default of 1 day, still counted from the block', async () => {
+    const blockedAt = Date.now() - 6 * HOUR
+    db.tables.mailboxes[0].paused_at = new Date(blockedAt).toISOString()
     const result = await scheduleMailboxResume('mb-1')
     expect(result!.bounce_cooldown_days).toBe(1)
+    expect(result!.resumed_now).toBe(false)
     const resumeAt = new Date(result!.resume_at).getTime()
-    expect(resumeAt).toBeGreaterThanOrEqual(before + 24 * HOUR - 1000)
-    expect(resumeAt).toBeLessThanOrEqual(Date.now() + 24 * HOUR + 1000)
+    expect(resumeAt).toBeGreaterThanOrEqual(blockedAt + 24 * HOUR - 1000)
+    expect(resumeAt).toBeLessThanOrEqual(blockedAt + 24 * HOUR + 1000)
   })
 
   it('uses the wait saved on this mailbox when no wait is given', async () => {
     db.tables.mailboxes[0].bounce_cooldown_days = 10
+    const blockedAt = new Date(db.tables.mailboxes[0].paused_at as string).getTime()
     const result = await scheduleMailboxResume('mb-1')
-    expect(result!.bounce_cooldown_days).toBe(10)
+    expect(result).toMatchObject({ bounce_cooldown_days: 10, resumed_now: false })
+    expect(new Date(result!.resume_at).getTime()).toBeGreaterThanOrEqual(blockedAt + 10 * 24 * HOUR - 1000)
+  })
+
+  it('resumes immediately when the wait since the block has already passed', async () => {
+    const result = await scheduleMailboxResume('mb-1', 1)
+    expect(result).toMatchObject({ bounce_cooldown_days: 1, resumed_now: true, rescheduled_jobs: 30 })
+    expect(db.tables.mailboxes[0].is_paused).toBe(false)
+    expect(db.tables.mailboxes[0].resume_at).toBeNull()
+    expect(db.tables.mailboxes[0].bounce_cooldown_days).toBe(1)
   })
 
   it('rejects a wait that is not one of the allowed options', async () => {

@@ -545,9 +545,10 @@ router.patch('/mailboxes/:id/warmup', async (req: Request, res: Response, next: 
  *   patch:
  *     summary: Schedule a paused mailbox to resume after a bounce cooldown (global admin only)
  *     description: >
- *       For a mailbox paused because of a high bounce rate. Sending stays paused for
- *       cooldown_days (1, 2, 3, 4, 5 or 10; default is the mailbox's saved value, or 1).
- *       That choice is saved on the mailbox. When the wait ends, the pause is cleared,
+ *       For a mailbox paused because of a high bounce rate. cooldown_days (1, 2, 3, 4, 5 or 10;
+ *       default is the mailbox's saved value, or 1) is counted from when the mailbox was blocked.
+ *       That choice is saved on the mailbox. If the wait has already passed, sending restarts now.
+ *       Otherwise the mailbox stays paused until then. When sending restarts, the pause is cleared,
  *       the bounce-rate check counts only emails sent from then on, and queued emails
  *       that became due while paused are spread over the send window.
  *     tags: [Admin]
@@ -568,7 +569,7 @@ router.patch('/mailboxes/:id/warmup', async (req: Request, res: Response, next: 
  *                 enum: [1, 2, 3, 4, 5, 10]
  *     responses:
  *       200:
- *         description: "{ id, is_paused: true, resume_at, bounce_cooldown_days }"
+ *         description: "{ id, is_paused, resume_at, bounce_cooldown_days, resumed_now, rescheduled_jobs }"
  *       400:
  *         description: Invalid mailbox ID or cooldown_days
  *       404:
@@ -597,7 +598,7 @@ router.patch('/mailboxes/:id/resume', async (req: Request, res: Response, next: 
     console.log(
       `[Admin] Mailbox ${req.params.id} scheduled to resume at ${result.resume_at} (${result.bounce_cooldown_days} day(s)) by ${req.user.email ?? req.user.id}`
     )
-    res.json({ id: req.params.id, is_paused: true, ...result })
+    res.json({ id: req.params.id, is_paused: !result.resumed_now, ...result })
   } catch (err) {
     next(err)
   }
