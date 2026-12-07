@@ -141,19 +141,25 @@ export async function resumeDueMailboxes(now = new Date()): Promise<number> {
 /**
  * Resumes a paused mailbox.
  *
- * - Clears the pause, its reason, and any scheduled resume time.
- * - Sets bounce_check_since to now, so the bounce-rate check only counts
- *   emails sent from now on and the old bounces do not pause it again.
  * - Emails marked sent without a delivery record are put back to pending, so a
  *   campaign continues from the lead it never actually reached.
  * - Emails that became due while paused would otherwise all go out at once;
  *   they are spread over the working window with the usual gaps and daily
  *   limit. Emails scheduled for later keep their time.
+ * - Then clears the pause, its reason, and any scheduled resume time, and sets
+ *   bounce_check_since to now so the bounce-rate check only counts emails sent
+ *   from now on and the old bounces do not pause it again.
+ *
+ * The queue is restored before the pause is cleared. A short request limit can
+ * otherwise unpause the mailbox and be cut off before those rows are rewritten,
+ * and a second restore does nothing because the mailbox is no longer paused.
  *
  * Returns null when the mailbox does not exist.
  */
 export async function resumeMailbox(mailboxId: string): Promise<ResumeResult | null> {
   const now = new Date()
+  const spread = await continueMailboxQueue(mailboxId, now)
+  if (!spread) return null
 
   const { data: mailbox, error } = await supabaseAdmin
     .from('mailboxes')
@@ -173,7 +179,7 @@ export async function resumeMailbox(mailboxId: string): Promise<ResumeResult | n
   if (error) throw new Error(`Failed to resume mailbox: ${error.message}`)
   if (!mailbox) return null
 
-  return continueMailboxQueue(mailboxId, now)
+  return spread
 }
 
 const PAGE_SIZE = 1000
@@ -256,19 +262,23 @@ async function spreadMailboxQueue(mailboxId: string, dailyLimit: number, now: Da
   const times = computeScheduledTimes(jobs.length, dailyLimit, now, sendOnWeekends)
   const updatedAt = new Date().toISOString()
 
-  for (let i = 0; i < jobs.length; i++) {
-    const scheduledAt = times[i].toISOString()
-    const { error } = await supabaseAdmin
-      .from('email_queue')
-      .update(
-        jobs[i].reopen
-          ? { status: 'pending', attempts: 0, last_error: null, scheduled_at: scheduledAt, updated_at: updatedAt }
-          : { scheduled_at: scheduledAt, updated_at: updatedAt }
-      )
-      .eq('id', jobs[i].id)
-      .eq('status', jobs[i].reopen ? 'sent' : 'pending')
-    if (error) throw new Error(`Failed to reschedule job ${jobs[i].id}: ${error.message}`)
-  }
+  // One round of writes. Doing them one after another can outlast the API
+  // request limit and leave the mailbox unpaused with the queue still closed.
+  await Promise.all(
+    jobs.map(async (job, i) => {
+      const scheduledAt = times[i].toISOString()
+      const { error } = await supabaseAdmin
+        .from('email_queue')
+        .update(
+          job.reopen
+            ? { status: 'pending', attempts: 0, last_error: null, scheduled_at: scheduledAt, updated_at: updatedAt }
+            : { scheduled_at: scheduledAt, updated_at: updatedAt }
+        )
+        .eq('id', job.id)
+        .eq('status', job.reopen ? 'sent' : 'pending')
+      if (error) throw new Error(`Failed to reschedule job ${job.id}: ${error.message}`)
+    })
+  )
 
   return { reopened_jobs: undelivered.length, rescheduled_jobs: jobs.length }
 }
