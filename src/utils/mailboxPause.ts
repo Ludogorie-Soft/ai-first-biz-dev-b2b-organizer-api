@@ -26,6 +26,8 @@ export interface ScheduledResume {
   bounce_cooldown_days: BounceCooldownDays
   /** True when the wait since the block had already passed, so sending restarts now. */
   resumed_now: boolean
+  /** Queue rows put back to pending. Zero when sending restarts later. */
+  reopened_jobs: number
   rescheduled_jobs: number
 }
 
@@ -226,10 +228,13 @@ async function fetchPage<T>(
   }
 }
 
-interface QueueSlot {
+interface QueueRow {
   id: string
   send_on_weekends: boolean
   scheduled_at: string
+}
+
+interface QueueSlot extends QueueRow {
   /** True when this row is still marked sent and must be put back to pending. */
   reopen: boolean
 }
@@ -241,7 +246,7 @@ interface QueueSlot {
  */
 async function spreadMailboxQueue(mailboxId: string, dailyLimit: number, now: Date): Promise<ResumeResult> {
   const undelivered = await findUndeliveredJobs(mailboxId)
-  const overdue = await fetchPage<QueueSlot>((from, to) =>
+  const overdue = await fetchPage<QueueRow>((from, to) =>
     supabaseAdmin
       .from('email_queue')
       .select('id, send_on_weekends, scheduled_at')
