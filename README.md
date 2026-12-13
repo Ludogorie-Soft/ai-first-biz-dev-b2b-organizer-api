@@ -95,6 +95,8 @@ supabase/migrations/024_friendly_warmup.sql
 supabase/migrations/025_sequence_templates.sql
 supabase/migrations/026_admin_email_jobs.sql
 supabase/migrations/027_mailbox_pause_reason.sql
+supabase/migrations/028_mailbox_bounce_cooldown.sql
+supabase/migrations/029_default_target_group.sql
 ```
 
 `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` talk to the Data API and cannot run these files. Add the Postgres URI to `.env` as `DATABASE_URL` (Supabase → Project Settings → Database → Connection string → URI, **direct** connection on port 5432, same project as `SUPABASE_URL`). Percent-encode special characters in the password.
