@@ -132,6 +132,16 @@ describe('POST /campaigns', () => {
     const res = await send('POST', '', newCampaign)
     expect(res.status).toBe(201)
   })
+
+  it('allows a campaign with no name', async () => {
+    db.tables.mailboxes = [{ ...pendingMailbox, friendly_warmup_pending: false }]
+    db.tables.sequences = [{ name: 'Ready', sequence_steps: [{ id: 'step' }] }]
+    const { name: _name, ...withoutName } = newCampaign
+    const res = await send('POST', '', withoutName)
+    expect(res.status).toBe(201)
+    const insert = db.writes.find((write) => write.table === 'campaigns' && write.op === 'insert')
+    expect(insert?.values).toMatchObject({ name: '' })
+  })
 })
 
 describe('PATCH /campaigns/:id', () => {

@@ -100,7 +100,7 @@ router.get('/', async (req: Request, res: Response, next: NextFunction): Promise
  *         application/json:
  *           schema:
  *             type: object
- *             required: [name, target_group_id, sequence_ids, mailbox_ids]
+ *             required: [target_group_id, sequence_ids, mailbox_ids]
  *             properties:
  *               name: { type: string }
  *               target_group_id: { type: string }
@@ -125,7 +125,7 @@ router.get('/', async (req: Request, res: Response, next: NextFunction): Promise
 router.post('/', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const schema = z.object({
-      name: z.string().min(1),
+      name: z.string().trim().optional().default(''),
       target_group_id: z.string().uuid(),
       description: z.string().optional(),
       sequence_ids: z.array(z.string().uuid()).min(1),
