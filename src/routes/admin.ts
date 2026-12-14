@@ -12,6 +12,7 @@ import {
   MAILBOX_PAUSE_FIELDS,
   scheduleMailboxResume,
 } from '../utils/mailboxPause'
+import { fetchAllRows } from '../utils/fetchAllRows'
 
 function getMondayUtcMidnight(): Date {
   const monday = new Date()
@@ -797,6 +798,96 @@ router.get('/campaigns/:id', async (req: Request, res: Response, next: NextFunct
       queue_counts: queueCounts,
       jobs: jobsRes.data ?? [],
     })
+  } catch (err) {
+    next(err)
+  }
+})
+
+const AUTH_USERS_PAGE_SIZE = 1000
+
+async function emailConfirmedByUserId(): Promise<Map<string, boolean>> {
+  const confirmed = new Map<string, boolean>()
+  for (let page = 1; page <= 50; page += 1) {
+    const { data, error } = await supabaseAdmin.auth.admin.listUsers({
+      page,
+      perPage: AUTH_USERS_PAGE_SIZE,
+    })
+    if (error) throw error
+    for (const user of data.users) {
+      confirmed.set(user.id, user.email_confirmed_at != null)
+    }
+    if (data.users.length < AUTH_USERS_PAGE_SIZE) return confirmed
+  }
+  return confirmed
+}
+
+/**
+ * @swagger
+ * /admin/users:
+ *   get:
+ *     summary: List all registered users with company membership and email confirmation (global admin only)
+ *     tags: [Admin]
+ *     security: [{ bearerAuth: [] }]
+ *     responses:
+ *       200:
+ *         description: Array of users with company count, comma-separated company names, and whether the email is confirmed
+ */
+router.get('/users', async (_req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const [users, memberships, companies, confirmedById] = await Promise.all([
+      fetchAllRows<{ id: string; email: string; company_id: string }>((from, to) =>
+        supabaseAdmin
+          .from('users')
+          .select('id, email, company_id')
+          .order('email', { ascending: true })
+          .order('id', { ascending: true })
+          .range(from, to)
+      ),
+      fetchAllRows<{ user_id: string; company_id: string }>((from, to) =>
+        supabaseAdmin
+          .from('user_companies')
+          .select('user_id, company_id')
+          .order('user_id', { ascending: true })
+          .order('company_id', { ascending: true })
+          .range(from, to)
+      ),
+      fetchAllRows<{ id: string; name: string }>((from, to) =>
+        supabaseAdmin
+          .from('companies')
+          .select('id, name')
+          .order('id', { ascending: true })
+          .range(from, to)
+      ),
+      emailConfirmedByUserId(),
+    ])
+
+    const nameById = new Map(companies.map((company) => [company.id, company.name]))
+    const companyIdsByUser = new Map<string, Set<string>>()
+    const addCompany = (userId: string, companyId: string | null | undefined) => {
+      if (!companyId) return
+      const ids = companyIdsByUser.get(userId) ?? new Set<string>()
+      ids.add(companyId)
+      companyIdsByUser.set(userId, ids)
+    }
+    for (const membership of memberships) addCompany(membership.user_id, membership.company_id)
+    for (const user of users) addCompany(user.id, user.company_id)
+
+    res.json(
+      users.map((user) => {
+        const companyIds = [...(companyIdsByUser.get(user.id) ?? [])]
+        const companyNames = companyIds
+          .map((id) => nameById.get(id))
+          .filter((name): name is string => Boolean(name))
+          .sort((a, b) => a.localeCompare(b, 'bg'))
+        return {
+          id: user.id,
+          email: user.email,
+          company_count: companyIds.length,
+          company_names: companyNames.join(', '),
+          email_confirmed: confirmedById.get(user.id) ?? false,
+        }
+      })
+    )
   } catch (err) {
     next(err)
   }
