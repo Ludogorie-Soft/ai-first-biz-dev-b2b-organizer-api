@@ -1,4 +1,5 @@
 import { supabaseAdmin } from '../config/supabase'
+import { fetchAllRows } from './fetchAllRows'
 
 /** Reply stats from email_logs (one row per categorized reply). */
 export async function computeCampaignReplyStats(
@@ -8,12 +9,16 @@ export async function computeCampaignReplyStats(
   for (const id of campaignIds) result.set(id, { total: 0, positive: 0 })
   if (campaignIds.length === 0) return result
 
-  const { data: rows } = await supabaseAdmin
-    .from('email_logs')
-    .select('campaign_id, reply_category')
-    .in('campaign_id', campaignIds)
+  const rows = await fetchAllRows<{ campaign_id: string; reply_category: string | null }>((from, to) =>
+    supabaseAdmin
+      .from('email_logs')
+      .select('campaign_id, reply_category')
+      .in('campaign_id', campaignIds)
+      .order('id', { ascending: true })
+      .range(from, to)
+  )
 
-  for (const row of rows ?? [] as { campaign_id: string; reply_category: string | null }[]) {
+  for (const row of rows) {
     if (!row.reply_category) continue
     const cur = result.get(row.campaign_id) ?? { total: 0, positive: 0 }
     cur.total++
@@ -34,23 +39,27 @@ export async function computeCampaignListProgress(
   for (const id of campaignIds) result.set(id, { steps_total: 0, steps_executed: 0 })
   if (campaignIds.length === 0) return result
 
-  const { data: csRows } = await supabaseAdmin
-    .from('campaign_sequences')
-    .select('campaign_id, sequence_id, created_at')
-    .in('campaign_id', campaignIds)
-
-  const sortedCs = [...(csRows ?? [])] as {
+  const csRows = await fetchAllRows<{
     campaign_id: string
     sequence_id: string
     created_at: string
-  }[]
-  sortedCs.sort((a, b) => {
+  }>((from, to) =>
+    supabaseAdmin
+      .from('campaign_sequences')
+      .select('campaign_id, sequence_id, created_at')
+      .in('campaign_id', campaignIds)
+      .order('campaign_id', { ascending: true })
+      .order('sequence_id', { ascending: true })
+      .range(from, to)
+  )
+
+  csRows.sort((a, b) => {
     if (a.campaign_id !== b.campaign_id) return a.campaign_id.localeCompare(b.campaign_id)
     return a.created_at.localeCompare(b.created_at)
   })
 
   const campaignToSequence = new Map<string, string>()
-  for (const row of sortedCs) {
+  for (const row of csRows) {
     if (!campaignToSequence.has(row.campaign_id)) {
       campaignToSequence.set(row.campaign_id, row.sequence_id)
     }
@@ -59,38 +68,50 @@ export async function computeCampaignListProgress(
   const sequenceIds = [...new Set(campaignToSequence.values())]
   if (sequenceIds.length === 0) return result
 
-  const { data: stepRows } = await supabaseAdmin
-    .from('sequence_steps')
-    .select('sequence_id')
-    .in('sequence_id', sequenceIds)
+  const stepRows = await fetchAllRows<{ sequence_id: string }>((from, to) =>
+    supabaseAdmin
+      .from('sequence_steps')
+      .select('sequence_id')
+      .in('sequence_id', sequenceIds)
+      .order('id', { ascending: true })
+      .range(from, to)
+  )
 
   const stepsPerSequence = new Map<string, number>()
   for (const sid of sequenceIds) stepsPerSequence.set(sid, 0)
-  for (const row of stepRows ?? [] as { sequence_id: string }[]) {
+  for (const row of stepRows) {
     stepsPerSequence.set(row.sequence_id, (stepsPerSequence.get(row.sequence_id) ?? 0) + 1)
   }
 
-  const { data: leadRows } = await supabaseAdmin
-    .from('leads')
-    .select('id, campaign_id, status')
-    .in('campaign_id', campaignIds)
+  const leadRows = await fetchAllRows<{ id: string; campaign_id: string; status: string }>((from, to) =>
+    supabaseAdmin
+      .from('leads')
+      .select('id, campaign_id, status')
+      .in('campaign_id', campaignIds)
+      .order('id', { ascending: true })
+      .range(from, to)
+  )
 
-  const { data: logRows } = await supabaseAdmin
-    .from('email_logs')
-    .select('campaign_id, sequence_id, lead_id, step_id')
-    .in('campaign_id', campaignIds)
-    .eq('status', 'sent')
+  const logRows = await fetchAllRows<{
+    campaign_id: string
+    sequence_id: string
+    lead_id: string
+    step_id: string
+  }>((from, to) =>
+    supabaseAdmin
+      .from('email_logs')
+      .select('campaign_id, sequence_id, lead_id, step_id')
+      .in('campaign_id', campaignIds)
+      .eq('status', 'sent')
+      .order('id', { ascending: true })
+      .range(from, to)
+  )
 
   const sentKey = (campaignId: string, sequenceId: string, leadId: string) =>
     `${campaignId}:${sequenceId}:${leadId}`
   const sentSets = new Map<string, Set<string>>()
 
-  for (const row of logRows ?? [] as {
-    campaign_id: string
-    sequence_id: string
-    lead_id: string
-    step_id: string
-  }[]) {
+  for (const row of logRows) {
     const seq = campaignToSequence.get(row.campaign_id)
     if (!seq || row.sequence_id !== seq) continue
     const key = sentKey(row.campaign_id, seq, row.lead_id)
@@ -105,7 +126,7 @@ export async function computeCampaignListProgress(
   }
 
   const leadsByCampaign = new Map<string, { id: string; status: string }[]>()
-  for (const l of leadRows ?? [] as { id: string; campaign_id: string; status: string }[]) {
+  for (const l of leadRows) {
     if (!leadsByCampaign.has(l.campaign_id)) leadsByCampaign.set(l.campaign_id, [])
     leadsByCampaign.get(l.campaign_id)!.push({ id: l.id, status: l.status })
   }

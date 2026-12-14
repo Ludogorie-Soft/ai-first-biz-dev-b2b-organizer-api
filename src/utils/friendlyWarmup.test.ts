@@ -5,9 +5,18 @@ const db = vi.hoisted(() => {
   const tables: Record<string, unknown> = {}
   const updates: { table: string; values: Record<string, unknown> }[] = []
   const from = (table: string) => {
+    let start = 0
+    let end = Number.POSITIVE_INFINITY
+    let ranged = false
     const result = () => {
-      const data = tables[table] ?? null
-      return { data, error: null, count: Array.isArray(data) ? data.length : 0 }
+      const raw = tables[table] ?? null
+      if (!Array.isArray(raw)) {
+        return { data: raw, error: null, count: 0 }
+      }
+      const sliceEnd = Number.isFinite(end) ? end + 1 : undefined
+      let data = raw.slice(start, sliceEnd)
+      if (!ranged && data.length > 1000) data = data.slice(0, 1000)
+      return { data, error: null, count: raw.length }
     }
     const first = async () => {
       const { data } = result()
@@ -19,6 +28,12 @@ const db = vi.hoisted(() => {
       in: () => builder,
       order: () => builder,
       limit: () => builder,
+      range: (from: number, to: number) => {
+        ranged = true
+        start = from
+        end = to
+        return builder
+      },
       update: (values: Record<string, unknown>) => {
         updates.push({ table, values })
         return builder
@@ -136,6 +151,65 @@ describe('checkAndCompleteCampaign', () => {
     setUp(true)
     db.tables.leads = [{ id: 'lead', status: 'active' }]
     await checkAndCompleteCampaign('campaign')
+    expect(db.updates).toEqual([])
+  })
+
+  it('completes when sent logs run past the 1000 row page', async () => {
+    setUp(false)
+    const leads = Array.from({ length: 501 }, (_, i) => ({
+      id: `lead-${String(i).padStart(4, '0')}`,
+      status: 'active',
+    }))
+    db.tables.leads = leads
+    db.tables.sequence_steps = [{ id: 'step-1' }, { id: 'step-2' }]
+    db.tables.email_logs = leads.flatMap((lead) => [
+      { id: `${lead.id}-step-1`, lead_id: lead.id, step_id: 'step-1', status: 'sent' },
+      { id: `${lead.id}-step-2`, lead_id: lead.id, step_id: 'step-2', status: 'sent' },
+    ])
+
+    await checkAndCompleteCampaign('campaign')
+
+    expect(db.updates).toContainEqual({ table: 'campaigns', values: { status: 'completed' } })
+  })
+
+  it('does not complete when an active lead past the first page is missing a step', async () => {
+    setUp(false)
+    const leads = Array.from({ length: 501 }, (_, i) => ({
+      id: `lead-${String(i).padStart(4, '0')}`,
+      status: 'active',
+    }))
+    db.tables.leads = leads
+    db.tables.sequence_steps = [{ id: 'step-1' }, { id: 'step-2' }]
+    db.tables.email_logs = leads.flatMap((lead) => {
+      const rows = [{ id: `${lead.id}-step-1`, lead_id: lead.id, step_id: 'step-1', status: 'sent' }]
+      if (lead.id !== 'lead-0500') {
+        rows.push({ id: `${lead.id}-step-2`, lead_id: lead.id, step_id: 'step-2', status: 'sent' })
+      }
+      return rows
+    })
+
+    await checkAndCompleteCampaign('campaign')
+
+    expect(db.updates).toEqual([])
+  })
+
+  it('does not complete when an active lead past the first lead page has no sends', async () => {
+    setUp(false)
+    const leads = Array.from({ length: 1001 }, (_, i) => ({
+      id: `lead-${String(i).padStart(4, '0')}`,
+      status: 'active',
+    }))
+    db.tables.leads = leads
+    db.tables.sequence_steps = [{ id: 'step-1' }]
+    db.tables.email_logs = leads.slice(0, 1000).map((lead) => ({
+      id: `${lead.id}-step-1`,
+      lead_id: lead.id,
+      step_id: 'step-1',
+      status: 'sent',
+    }))
+
+    await checkAndCompleteCampaign('campaign')
+
     expect(db.updates).toEqual([])
   })
 })

@@ -1,5 +1,11 @@
 import { supabaseAdmin } from '../config/supabase'
+import { fetchAllRows } from './fetchAllRows'
 import { releaseFriendlyWarmup } from './friendlyWarmup'
+
+interface LeadRow {
+  id: string
+  status: string
+}
 
 async function getPrimarySequenceId(campaignId: string): Promise<string | null> {
   const { data } = await supabaseAdmin
@@ -12,23 +18,36 @@ async function getPrimarySequenceId(campaignId: string): Promise<string | null> 
   return (data as { sequence_id: string } | null)?.sequence_id ?? null
 }
 
+async function getCampaignLeads(campaignId: string): Promise<LeadRow[]> {
+  return fetchAllRows<LeadRow>((from, to) =>
+    supabaseAdmin
+      .from('leads')
+      .select('id, status')
+      .eq('campaign_id', campaignId)
+      .order('id', { ascending: true })
+      .range(from, to)
+  )
+}
+
 async function getSentStepsByLead(
   campaignId: string,
   sequenceId: string
 ): Promise<Map<string, Set<string>>> {
-  const { data: logs } = await supabaseAdmin
-    .from('email_logs')
-    .select('lead_id, step_id')
-    .eq('campaign_id', campaignId)
-    .eq('sequence_id', sequenceId)
-    .eq('status', 'sent')
+  const logs = await fetchAllRows<{ lead_id: string; step_id: string }>((from, to) =>
+    supabaseAdmin
+      .from('email_logs')
+      .select('lead_id, step_id')
+      .eq('campaign_id', campaignId)
+      .eq('sequence_id', sequenceId)
+      .eq('status', 'sent')
+      .order('id', { ascending: true })
+      .range(from, to)
+  )
 
   const map = new Map<string, Set<string>>()
-  for (const row of logs ?? []) {
-    const lid = (row as { lead_id: string; step_id: string }).lead_id
-    const sid = (row as { step_id: string }).step_id
-    if (!map.has(lid)) map.set(lid, new Set())
-    map.get(lid)!.add(sid)
+  for (const row of logs) {
+    if (!map.has(row.lead_id)) map.set(row.lead_id, new Set())
+    map.get(row.lead_id)!.add(row.step_id)
   }
   return map
 }
@@ -48,12 +67,7 @@ export async function computeCampaignSequenceProgress(
     .eq('sequence_id', sequenceId)
   const steps_total = count ?? 0
 
-  const { data: leads } = await supabaseAdmin
-    .from('leads')
-    .select('id, status')
-    .eq('campaign_id', campaignId)
-
-  const leadList = (leads ?? []) as { id: string; status: string }[]
+  const leadList = await getCampaignLeads(campaignId)
   if (leadList.length === 0 || steps_total === 0) {
     return { steps_total, steps_executed: 0 }
   }
@@ -72,8 +86,7 @@ export async function computeCampaignSequenceProgress(
   return { steps_total, steps_executed }
 }
 
-/** Mark campaign completed when every active lead has a sent log for each step in the primary sequence. */
-export async function checkAndCompleteCampaign(campaignId: string): Promise<void> {
+async function completeCampaignIfFinished(campaignId: string): Promise<void> {
   const { data: campaign } = await supabaseAdmin
     .from('campaigns')
     .select('status, is_warmup')
@@ -94,12 +107,7 @@ export async function checkAndCompleteCampaign(campaignId: string): Promise<void
   const steps_total = count ?? 0
   if (steps_total === 0) return
 
-  const { data: leads } = await supabaseAdmin
-    .from('leads')
-    .select('id, status')
-    .eq('campaign_id', campaignId)
-
-  const leadList = (leads ?? []) as { id: string; status: string }[]
+  const leadList = await getCampaignLeads(campaignId)
   if (leadList.length === 0) return
 
   const sentMap = await getSentStepsByLead(campaignId, sequenceId)
@@ -123,5 +131,23 @@ export async function checkAndCompleteCampaign(campaignId: string): Promise<void
 
   if ((campaign as { is_warmup?: boolean }).is_warmup) {
     await releaseFriendlyWarmup(campaignId)
+  }
+}
+
+/**
+ * Mark the campaign completed when every active lead has a sent log for each
+ * step in the primary sequence.
+ *
+ * Errors stay inside this function. It runs after a send has already succeeded,
+ * and a thrown error there would retry that send.
+ */
+export async function checkAndCompleteCampaign(campaignId: string): Promise<void> {
+  try {
+    await completeCampaignIfFinished(campaignId)
+  } catch (err) {
+    console.error(
+      '[CampaignCompletion] Failed to check campaign:',
+      err instanceof Error ? err.message : err
+    )
   }
 }

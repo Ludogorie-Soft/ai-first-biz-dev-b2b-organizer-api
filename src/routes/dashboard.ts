@@ -4,6 +4,7 @@ import { supabaseAdmin } from '../config/supabase'
 import { authMiddleware } from '../middleware/auth'
 import { ReplyCategory } from '../types'
 import { checkAndCompleteCampaign, computeCampaignSequenceProgress } from '../utils/campaignCompletion'
+import { fetchAllRows } from '../utils/fetchAllRows'
 
 const router = Router()
 router.use(authMiddleware)
@@ -79,12 +80,18 @@ router.get('/:id/stats', async (req: Request, res: Response, next: NextFunction)
       return
     }
 
-    const { data: logs, error: logsErr } = await supabaseAdmin
-      .from('email_logs')
-      .select('status, reply_category')
-      .eq('campaign_id', campaignId)
-    if (logsErr) {
-      res.status(400).json({ error: logsErr.message })
+    let logs: EmailLog[]
+    try {
+      logs = await fetchAllRows<EmailLog>((from, to) =>
+        supabaseAdmin
+          .from('email_logs')
+          .select('status, reply_category')
+          .eq('campaign_id', campaignId)
+          .order('id', { ascending: true })
+          .range(from, to)
+      )
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to load email logs' })
       return
     }
 
@@ -99,7 +106,7 @@ router.get('/:id/stats', async (req: Request, res: Response, next: NextFunction)
       >,
     }
 
-    for (const log of (logs ?? []) as EmailLog[]) {
+    for (const log of logs) {
       if (log.status === 'sent') logStats.sent++
       else if (log.status === 'pending') logStats.pending++
       else if (log.status === 'failed') logStats.failed++
