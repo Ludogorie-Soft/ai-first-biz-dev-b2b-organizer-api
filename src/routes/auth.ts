@@ -43,6 +43,66 @@ async function sendVerificationEmail(userId: string, email: string): Promise<voi
     .catch((e: Error) => console.error('[Auth] Failed to send verification email:', e.name, e.message))
 }
 
+const FORGOT_PASSWORD_MESSAGE =
+  'If an account is registered for this email, we sent a link to choose a new password.'
+
+const RESET_COOLDOWN_MS = 60_000
+
+function escapeIlike(value: string): string {
+  return value.replace(/[\\%_]/g, (ch) => `\\${ch}`)
+}
+
+async function sendPasswordResetEmail(userId: string, email: string): Promise<void> {
+  const { data: existing } = await supabaseAdmin
+    .from('password_resets')
+    .select('created_at')
+    .eq('user_id', userId)
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle()
+
+  if (existing && Date.now() - new Date(existing.created_at).getTime() < RESET_COOLDOWN_MS) {
+    return
+  }
+
+  await supabaseAdmin.from('password_resets').delete().eq('user_id', userId)
+
+  const { data: reset, error } = await supabaseAdmin
+    .from('password_resets')
+    .insert({ user_id: userId })
+    .select('token')
+    .single()
+  if (!reset) {
+    console.error('[Auth] Failed to create password reset token:', error?.message)
+    return
+  }
+
+  const resetUrl = `${process.env.FRONTEND_URL}/reset-password?token=${reset.token}`
+  await sesClient.send(new SendEmailCommand({
+    Source: process.env.SES_FROM_EMAIL!,
+    Destination: { ToAddresses: [email] },
+    Message: {
+      Subject: { Data: 'Reset your password', Charset: 'UTF-8' },
+      Body: {
+        Html: {
+          Charset: 'UTF-8',
+          Data: `
+            <div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:32px">
+              <h2 style="color:#1e293b">Reset your password</h2>
+              <p style="color:#475569">Click the button below to choose a new password. The link expires in 1 hour and can only be used once.</p>
+              <a href="${resetUrl}" style="display:inline-block;margin-top:16px;padding:12px 24px;background:#4f46e5;color:#fff;text-decoration:none;border-radius:8px;font-weight:600">
+                Choose a new password
+              </a>
+              <p style="margin-top:24px;color:#94a3b8;font-size:12px">If you didn't ask to reset your password, you can ignore this email.</p>
+            </div>`,
+        },
+      },
+    },
+  }))
+    .then((r) => console.log('[Auth] Password reset email accepted by SES, MessageId:', r.MessageId))
+    .catch((e: Error) => console.error('[Auth] Failed to send password reset email:', e.name, e.message))
+}
+
 const registerSchema = z.object({
   email: z.string().email(),
   password: z.string().min(8),
@@ -263,6 +323,139 @@ router.post('/refresh', async (req: Request, res: Response, next: NextFunction):
       refresh_token: data.session.refresh_token,
       expires_in: data.session.expires_in,
     })
+  } catch (err) {
+    if (err instanceof ZodError) {
+      res.status(400).json({ error: err.errors[0]?.message ?? 'Validation error' })
+      return
+    }
+    next(err)
+  }
+})
+
+const forgotPasswordSchema = z.object({
+  email: z.string().email(),
+})
+
+const resetPasswordSchema = z.object({
+  token: z.string().uuid(),
+  password: z.string().min(8),
+})
+
+/**
+ * @swagger
+ * /auth/forgot-password:
+ *   post:
+ *     summary: Request a password reset email
+ *     description: Always returns the same message, whether or not the email is registered.
+ *     tags: [Auth]
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [email]
+ *             properties:
+ *               email: { type: string }
+ *     responses:
+ *       200:
+ *         description: Generic confirmation that a reset email may have been sent
+ *       400:
+ *         description: Validation error
+ */
+router.post('/forgot-password', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const { email } = forgotPasswordSchema.parse(req.body)
+    const normalized = email.trim().toLowerCase()
+
+    const { data: matches, error } = await supabaseAdmin
+      .from('users')
+      .select('id, email')
+      .ilike('email', escapeIlike(normalized))
+      .limit(5)
+
+    if (error) {
+      console.error('[Auth] Password reset lookup failed:', error.message)
+    } else {
+      for (const user of matches ?? []) {
+        try {
+          await sendPasswordResetEmail(user.id, user.email)
+        } catch (sendErr) {
+          const err = sendErr as Error
+          console.error('[Auth] Password reset email failed:', err.name, err.message)
+        }
+      }
+    }
+
+    res.json({ message: FORGOT_PASSWORD_MESSAGE })
+  } catch (err) {
+    if (err instanceof ZodError) {
+      res.status(400).json({ error: err.errors[0]?.message ?? 'Validation error' })
+      return
+    }
+    next(err)
+  }
+})
+
+/**
+ * @swagger
+ * /auth/reset-password:
+ *   post:
+ *     summary: Set a new password using a reset link token
+ *     tags: [Auth]
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [token, password]
+ *             properties:
+ *               token: { type: string, format: uuid }
+ *               password: { type: string }
+ *     responses:
+ *       200:
+ *         description: Password updated
+ *       400:
+ *         description: Invalid or expired token, or validation error
+ */
+router.post('/reset-password', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const body = resetPasswordSchema.parse(req.body)
+
+    const { data: reset, error } = await supabaseAdmin
+      .from('password_resets')
+      .select('user_id, expires_at')
+      .eq('token', body.token)
+      .maybeSingle()
+
+    if (error) {
+      console.error('[Auth] Password reset token lookup failed:', error.message)
+      res.status(400).json({ error: 'Invalid or expired reset link.' })
+      return
+    }
+
+    if (!reset || new Date(reset.expires_at) < new Date()) {
+      if (reset) {
+        await supabaseAdmin.from('password_resets').delete().eq('token', body.token)
+      }
+      res.status(400).json({ error: 'Invalid or expired reset link.' })
+      return
+    }
+
+    const { error: updateError } = await supabaseAdmin.auth.admin.updateUserById(reset.user_id, {
+      password: body.password,
+      email_confirm: true,
+    })
+    if (updateError) {
+      res.status(400).json({ error: updateError.message })
+      return
+    }
+
+    await supabaseAdmin.from('password_resets').delete().eq('user_id', reset.user_id)
+    await supabaseAdmin.from('email_verifications').delete().eq('user_id', reset.user_id)
+
+    res.json({ message: 'Password updated. You can now sign in.' })
   } catch (err) {
     if (err instanceof ZodError) {
       res.status(400).json({ error: err.errors[0]?.message ?? 'Validation error' })

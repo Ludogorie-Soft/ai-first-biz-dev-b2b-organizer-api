@@ -65,7 +65,7 @@ Fill in the required values (see [Environment Variables](#environment-variables)
 
 ### 3. Run database migrations
 
-Apply these in order against the database for `SUPABASE_URL`. A fresh database needs every file. A database that is already on `024` only needs `025`.
+Apply these in order against the database for `SUPABASE_URL`. A fresh database needs every file. If earlier files are already applied, run only the ones that are not there yet — a database that already has `029` only needs `030`.
 
 ```
 supabase/migrations/001_initial_schema.sql
@@ -97,6 +97,7 @@ supabase/migrations/026_admin_email_jobs.sql
 supabase/migrations/027_mailbox_pause_reason.sql
 supabase/migrations/028_mailbox_bounce_cooldown.sql
 supabase/migrations/029_default_target_group.sql
+supabase/migrations/030_password_resets.sql
 ```
 
 `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` talk to the Data API and cannot run these files. Add the Postgres URI to `.env` as `DATABASE_URL` (Supabase → Project Settings → Database → Connection string → URI, **direct** connection on port 5432, same project as `SUPABASE_URL`). Percent-encode special characters in the password.
