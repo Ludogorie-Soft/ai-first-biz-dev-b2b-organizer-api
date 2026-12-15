@@ -893,4 +893,63 @@ router.get('/users', async (_req: Request, res: Response, next: NextFunction): P
   }
 })
 
+/**
+ * @swagger
+ * /admin/users/{id}/confirm-email:
+ *   patch:
+ *     summary: Confirm a registered user's email so they can sign in (global admin only)
+ *     tags: [Admin]
+ *     security: [{ bearerAuth: [] }]
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200:
+ *         description: Email confirmed
+ *       404:
+ *         description: User not found
+ */
+router.patch('/users/:id/confirm-email', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  if (!z.string().uuid().safeParse(req.params.id).success) {
+    res.status(400).json({ error: 'Invalid user ID' })
+    return
+  }
+  const userId = req.params.id as string
+
+  try {
+    const { data: profile, error: profileErr } = await supabaseAdmin
+      .from('users')
+      .select('id')
+      .eq('id', userId)
+      .maybeSingle()
+    if (profileErr) {
+      res.status(400).json({ error: profileErr.message })
+      return
+    }
+    if (!profile) {
+      res.status(404).json({ error: 'User not found' })
+      return
+    }
+
+    const { data, error } = await supabaseAdmin.auth.admin.updateUserById(userId, {
+      email_confirm: true,
+    })
+    if (error || !data.user) {
+      res.status(400).json({ error: error?.message ?? 'Could not confirm email' })
+      return
+    }
+
+    await supabaseAdmin.from('email_verifications').delete().eq('user_id', userId)
+
+    res.json({
+      id: data.user.id,
+      email_confirmed: data.user.email_confirmed_at != null,
+    })
+  } catch (err) {
+    next(err)
+  }
+})
+
 export default router
